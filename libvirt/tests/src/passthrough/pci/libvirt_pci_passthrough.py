@@ -298,21 +298,54 @@ def run(test, params, env):
                 if carrier != "1":
                     logging.info("Interface %s (%s) has no carrier / link down. Skipping ping.", nic_name, val)
                     continue
-                session.cmd("ip addr flush dev %s" % nic_name)
+
+                # Convert netmask to CIDR
                 cidr_mask = netmask_to_cidr(netmask)
-                session.cmd("ip addr add %s/%s dev %s"
-                            % (net_ip, cidr_mask, nic_name))
-                session.cmd("ip link set %s up" % nic_name)
-                # Pinging using nic_name is having issue,
-                # hence replaced with IPAddress
-                s_ping, o_ping = utils_test.ping(server_ip, count=5,
-                                                 interface=net_ip, timeout=30,
-                                                 session=session)
-                logging.info(o_ping)
-                if s_ping != 0:
-                    err_msg = "Ping test fails, error info: '%s'"
-                    test.fail(err_msg % o_ping)
-                ping_success_count += 1
+
+                # Clear console port and open a fresh serial session
+                # virsh console only allows one connection at a time on pSeries
+                logging.info("Clearing serial console before login")
+                vm.cleanup_serial_console()
+                vm.create_serial_console()
+                time.sleep(2)
+
+                serial_session = vm.wait_for_serial_login(timeout=60)
+                try:
+                    # Bring interface up
+                    logging.info("Bringing up interface %s", nic_name)
+                    serial_session.cmd("ip link set %s up" % nic_name, timeout=30)
+                    time.sleep(2)
+
+                    # Configure IP
+                    logging.info("Configuring IP %s/%s on %s", net_ip, cidr_mask, nic_name)
+                    serial_session.cmd("ip addr flush dev %s" % nic_name, timeout=30)
+                    serial_session.cmd("ip addr add %s/%s dev %s" % (net_ip, cidr_mask, nic_name), timeout=30)
+
+                    # Verify IP configuration
+                    ip_check = serial_session.cmd_output(
+                        "ip -4 addr show dev %s" % nic_name, timeout=30)
+                    if "inet %s" % net_ip not in ip_check:
+                        test.fail("Failed to configure IP %s on %s" % (net_ip, nic_name))
+                    logging.info("IP configured successfully on %s", nic_name)
+
+                    # Ping via source IP (not -I nic_name).
+                    # -I nic_name forces packets out the physical port which has no path
+                    # to virbr0. Using source IP lets kernel route via enp0s1 -> virbr0.
+                    logging.info("Pinging %s from source IP %s", server_ip, net_ip)
+                    s_ping, o_ping = utils_test.ping(
+                        server_ip,
+                        count=5,
+                        interface=str(net_ip),
+                        timeout=30,
+                        session=serial_session)
+                    logging.info(o_ping)
+                    if s_ping != 0:
+                        test.fail("Ping to %s failed, error info: '%s'" % (server_ip, o_ping))
+                    logging.info("Ping to %s successful", server_ip)
+                    ping_success_count += 1
+
+                finally:
+                    serial_session.close()
                 # Each interface should have unique IP
                 # For ppc64 arch let's test using one ip only
                 if arch != "ppc64le":
